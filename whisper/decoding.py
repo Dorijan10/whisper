@@ -331,6 +331,17 @@ class BeamSearchDecoder(TokenDecoder):
             self.finished_sequences = [{} for _ in range(n_audio)]
 
         logprobs = F.log_softmax(logits.float(), dim=-1)
+
+        # Compute the top candidates and their cumulative scores for every beam
+        # in one batched op and move them to the CPU in a single bulk transfer,
+        # instead of the original per-beam, per-candidate loop that called
+        # .item() twice per candidate (n_audio * beam_size * (beam_size + 1) * 2
+        # separate GPU syncs each step). Same candidates, same scores.
+        topk_logprobs, topk_tokens = logprobs.topk(self.beam_size + 1, dim=-1)
+        cumulative = (sum_logprobs.unsqueeze(1) + topk_logprobs).tolist()
+        topk_tokens = topk_tokens.tolist()
+        prefixes = tokens.tolist()
+
         next_tokens, source_indices, finished_sequences = [], [], []
         for i in range(n_audio):
             scores, sources, finished = {}, {}, {}
@@ -338,11 +349,10 @@ class BeamSearchDecoder(TokenDecoder):
             # STEP 1: calculate the cumulative log probabilities for possible candidates
             for j in range(self.beam_size):
                 idx = i * self.beam_size + j
-                prefix = tokens[idx].tolist()
-                for logprob, token in zip(*logprobs[idx].topk(self.beam_size + 1)):
-                    new_logprob = (sum_logprobs[idx] + logprob).item()
-                    sequence = tuple(prefix + [token.item()])
-                    scores[sequence] = new_logprob
+                prefix = prefixes[idx]
+                for logprob, token in zip(cumulative[idx], topk_tokens[idx]):
+                    sequence = tuple(prefix + [token])
+                    scores[sequence] = logprob
                     sources[sequence] = idx
 
             # STEP 2: rank the candidates and keep the top beam_size sequences for each audio
